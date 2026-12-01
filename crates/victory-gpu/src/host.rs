@@ -10765,6 +10765,46 @@ fn allow_tearing_asked() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOW_TEARING").is_some_and(|v| v == "1"))
 }
 
+/// Even presents (`VICTORY_PRESENT_PACE=1`; ported from the VIctory-NVIDIA RDNA 4 branch, 1 December
+/// 2026): our Present waits until 92% of the recent mean time between presents has passed. Presents came in
+/// pairs there (about 25 ms then 50 ms); held this way, frames over 50 ms fell from 12% to 1-4% and the mean
+/// change between frames from 16.5 to 5 ms, for 0.3 fps. Nothing is held while the mean is under 20 ms
+/// (loading, menus), nor for longer than 15 ms.
+fn even_present() {
+    const PACE: f64 = 0.92;
+    const WEIGHT: f64 = 0.1;
+    const PACED_FROM_MS: f64 = 20.0;
+    const MOST_MS: f64 = 15.0;
+    static STATE: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRESENT_PACE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("even presents: our Present waits for 92% of the recent mean interval (VICTORY_PRESENT_PACE=1)");
+        }
+        on
+    });
+    if !on {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some((last, mean)) = *state else {
+        *state = Some((now, 33.3));
+        return;
+    };
+    let since = (now - last).as_secs_f64() * 1e3;
+    let target = mean * PACE;
+    let mut end = now;
+    if mean >= PACED_FROM_MS && since < target {
+        std::thread::sleep(std::time::Duration::from_secs_f64((target - since).min(MOST_MS) / 1e3));
+        end = std::time::Instant::now();
+    }
+    let interval = (end - last).as_secs_f64() * 1e3;
+    let mean = if (5.0..=100.0).contains(&interval) { mean * (1.0 - WEIGHT) + interval * WEIGHT } else { mean };
+    *state = Some((end, mean));
+}
+
 fn vsync_asked() -> Option<bool> {
     static MODE: OnceLock<Option<bool>> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_VSYNC").ok().as_deref() {
@@ -11742,6 +11782,7 @@ impl Host {
             // With VICTORY_ALLOW_TEARING=1 (and VSync off), present without
             // 60 Hz VSync quantization so frame-gen does not drop 30 -> 20 -> 15.
             let vsync = vsync_asked().unwrap_or(generated && !p.tearing);
+            even_present();
             let mut status = if p.tearing && !vsync {
                 p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING)
             } else {
