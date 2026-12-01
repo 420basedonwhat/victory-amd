@@ -5722,9 +5722,64 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     desc
 }
 
+/// `VICTORY_NULL_COPIED=1` (ported from the VIctory-NVIDIA RDNA 4 branch): the two plain null
+/// descriptors are made once, in a heap the card does not see, and copied into slots instead of made in
+/// each. There, making them took 9.2 ms of the 20.9 ms the heaps' records cost a frame; frame -0.8 ms.
+fn null_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_COPIED").is_some_and(|v| v == "1"))
+}
+
+/// The ready-made null descriptors: (texture, buffer) slots of a heap kept for the process.
+fn staged_nulls() -> Option<(usize, usize)> {
+    static NULLS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *NULLS.get_or_init(|| {
+        let host = host()?;
+        // SAFETY: plain heap creation; the heap is kept (leaked) for the process.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .ok()?;
+            let start = heap.GetCPUDescriptorHandleForHeapStart();
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let (texture, buffer) = (start.ptr, start.ptr + step);
+            make_null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: texture });
+            make_null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: buffer });
+            std::mem::forget(heap);
+            Some((texture, buffer))
+        }
+    })
+}
+
+/// Copies a ready-made null descriptor to `at`; false when there is none.
+fn copy_null(at: D3D12_CPU_DESCRIPTOR_HANDLE, buffer: bool) -> bool {
+    if !null_copied() {
+        return false;
+    }
+    let (Some(host), Some((texture, raw))) = (host(), staged_nulls()) else {
+        return false;
+    };
+    let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: if buffer { raw } else { texture } };
+    // SAFETY: a slot of our heap, and a slot of the kept heap of nulls.
+    unsafe { host.device.CopyDescriptorsSimple(1, at, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    true
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if copy_null(at, true) {
+        return;
+    }
+    make_null_buffer_view(at);
+}
+
+fn make_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -5777,6 +5832,13 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if copy_null(at, false) {
+        return;
+    }
+    make_null_view(at);
+}
+
+fn make_null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
